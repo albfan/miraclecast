@@ -64,6 +64,9 @@ struct ctl_sink {
 
     struct rtsp *rtsp;
 
+    sd_event_source *idr_source;
+    int idr_count;
+
     bool connected : 1;
     bool hup : 1;
 
