@@ -1397,9 +1397,26 @@ static void supplicant_event_ap_sta_connected(struct supplicant *s,
 
 	ifname = wpas_message_get_ifname(ev);
 	if (!ifname) {
-		log_debug("no ifname in AP-STA-CONNECTED: %s",
-			  wpas_message_get_raw(ev));
-		return;
+		/* wpa_supplicant >= 2.10 sends this event on the global
+		 * socket without IFNAME=; fall back to our GO group. */
+		struct shl_dlist *i;
+
+		g = NULL;
+		shl_dlist_for_each(i, &s->groups) {
+			struct supplicant_group *t;
+
+			t = shl_dlist_entry(i, struct supplicant_group, list);
+			if (t->go) {
+				g = t;
+				break;
+			}
+		}
+		if (!g) {
+			log_debug("no ifname in AP-STA-CONNECTED: %s",
+				  wpas_message_get_raw(ev));
+			return;
+		}
+		ifname = g->ifname;
 	}
 
 	g = find_group_by_ifname(s, ifname);
