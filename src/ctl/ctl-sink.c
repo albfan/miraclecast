@@ -165,6 +165,75 @@ bool check_rtsp_option(struct rtsp_message *m, char *option) {
 	return rtsp_message_read(m, "{<>}", option) >= 0;
 }
 
+/*
+ * Some sources (e.g. Android) send a keyframe only every ~15 s, so the picture
+ * stays black until then. Ask for one (M13, wfd_idr_request) 0.5, 1.5, 2.5 and
+ * 3.5 s after PLAY: the player may need a few seconds to listen.
+ */
+#define SINK_IDR_REQUESTS 4
+#define SINK_IDR_FIRST (500ULL * 1000ULL)
+#define SINK_IDR_INTERVAL (1000ULL * 1000ULL)
+
+static int sink_idr_fn(sd_event_source *source, uint64_t usec, void *data)
+{
+	_rtsp_message_unref_ struct rtsp_message *rep = NULL;
+	struct ctl_sink *s = data;
+	int r;
+
+	if (!s->connected || !s->rtsp || !s->session)
+		return 0;
+
+	r = rtsp_message_new_request(s->rtsp,
+				     &rep,
+				     "SET_PARAMETER",
+				     "rtsp://localhost/wfd1.0");
+	if (r >= 0)
+		r = rtsp_message_append(rep, "<s>", "Session", s->session);
+	if (r >= 0)
+		r = rtsp_message_append(rep, "{&}", "wfd_idr_request");
+	if (r < 0)
+		return cli_ERR(r);
+
+	rtsp_message_seal(rep);
+	cli_debug("OUTGOING: %s\n", rtsp_message_get_raw(rep));
+
+	r = rtsp_call_async(s->rtsp, rep, sink_req_fn, NULL, 0, NULL);
+	if (r < 0)
+		return cli_ERR(r);
+
+	/* time sources are one-shot: re-arm explicitly */
+	if (++s->idr_count < SINK_IDR_REQUESTS) {
+		sd_event_source_set_time(source, usec + SINK_IDR_INTERVAL);
+		sd_event_source_set_enabled(source, SD_EVENT_ONESHOT);
+	}
+
+	return 0;
+}
+
+static int sink_play_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
+{
+	struct ctl_sink *s = data;
+	uint64_t now;
+	int r;
+
+	cli_debug("INCOMING: %s\n", rtsp_message_get_raw(m));
+
+	s->idr_count = 0;
+	now = shl_now(CLOCK_MONOTONIC);
+	if (s->idr_source) {
+		sd_event_source_set_time(s->idr_source, now + SINK_IDR_FIRST);
+		sd_event_source_set_enabled(s->idr_source, SD_EVENT_ONESHOT);
+		return 0;
+	}
+
+	r = sd_event_add_time(s->event, &s->idr_source, CLOCK_MONOTONIC,
+			      now + SINK_IDR_FIRST, 0, sink_idr_fn, s);
+	if (r < 0)
+		cli_vERR(r);
+
+	return 0;
+}
+
 static int sink_setup_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
 {
 	_rtsp_message_unref_ struct rtsp_message *rep = NULL;
@@ -204,7 +273,7 @@ static int sink_setup_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
 	rtsp_message_seal(rep);
 	cli_debug("OUTGOING: %s\n", rtsp_message_get_raw(rep));
 
-	r = rtsp_call_async(s->rtsp, rep, sink_req_fn, NULL, 0, NULL);
+	r = rtsp_call_async(s->rtsp, rep, sink_play_fn, s, 0, NULL);
 	if (r < 0)
 		return cli_ERR(r);
 
@@ -528,6 +597,11 @@ static void sink_close(struct ctl_sink *s)
 	s->rtsp = NULL;
 	sd_event_source_unref(s->fd_source);
 	s->fd_source = NULL;
+	if (s->idr_source) {
+		sd_event_source_set_enabled(s->idr_source, SD_EVENT_OFF);
+		sd_event_source_unref(s->idr_source);
+		s->idr_source = NULL;
+	}
 	close(s->fd);
 	s->fd = -1;
 	s->connected = false;
