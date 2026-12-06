@@ -717,8 +717,10 @@ void ctl_fn_peer_connected(struct ctl_peer *p)
 
 		sink_connected = false;
 		sink_timeout_time = 1;
+		/* was 1 s; a refused connect is retried at once anyway
+		 * (ctl_fn_sink_disconnected) */
 		schedule_timeout(&sink_timeout,
-				 sink_timeout_time * 1000ULL * 1000ULL,
+				 100 * 1000ULL,
 				 sink_timeout_fn,
 				 NULL);
 	}
