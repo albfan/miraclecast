@@ -606,9 +606,19 @@ void ctl_fn_sink_resolution_set(struct ctl_sink *s)
 		spawn_gst(s);
 }
 
+/* Peers without WFD subelements are ignored, unless they asked us to connect:
+ * some sources (NetworkManager/gnome-network-displays) send the GO negotiation
+ * request before their WFD information has been seen. */
+static bool ignore_peer(struct ctl_peer *p)
+{
+	return p->l != running_link ||
+	       (shl_isempty(p->wfd_subelements) &&
+		p != pending_peer && p != running_peer);
+}
+
 void ctl_fn_peer_new(struct ctl_peer *p)
 {
-	if (p->l != running_link || shl_isempty(p->wfd_subelements))
+	if (ignore_peer(p))
 		return;
 
 	if (cli_running())
@@ -618,7 +628,7 @@ void ctl_fn_peer_new(struct ctl_peer *p)
 
 void ctl_fn_peer_free(struct ctl_peer *p)
 {
-	if (p->l != running_link || shl_isempty(p->wfd_subelements))
+	if (ignore_peer(p))
 		return;
 
 	if (p == pending_peer) {
@@ -649,7 +659,7 @@ void ctl_fn_peer_provision_discovery(struct ctl_peer *p,
 				     const char *prov,
 				     const char *pin)
 {
-	if (p->l != running_link || shl_isempty(p->wfd_subelements))
+	if (ignore_peer(p))
 		return;
 
 	if (cli_running())
@@ -661,7 +671,7 @@ void ctl_fn_peer_go_neg_request(struct ctl_peer *p,
 				     const char *prov,
 				     const char *pin)
 {
-	if (p->l != running_link || shl_isempty(p->wfd_subelements))
+	if (p->l != running_link)
 		return;
 
 	if (cli_running())
@@ -686,7 +696,7 @@ void ctl_fn_peer_go_neg_request(struct ctl_peer *p,
 
 void ctl_fn_peer_formation_failure(struct ctl_peer *p, const char *reason)
 {
-	if (p->l != running_link || shl_isempty(p->wfd_subelements))
+	if (ignore_peer(p))
 		return;
 
 	if (cli_running())
@@ -701,7 +711,7 @@ void ctl_fn_peer_formation_failure(struct ctl_peer *p, const char *reason)
 
 void ctl_fn_peer_connected(struct ctl_peer *p)
 {
-	if (p->l != running_link || shl_isempty(p->wfd_subelements))
+	if (ignore_peer(p))
 		return;
 
 	if (cli_running())
@@ -726,7 +736,7 @@ void ctl_fn_peer_connected(struct ctl_peer *p)
 
 void ctl_fn_peer_disconnected(struct ctl_peer *p)
 {
-	if (p->l != running_link || shl_isempty(p->wfd_subelements))
+	if (ignore_peer(p))
 		return;
 
 	if (p == running_peer) {
