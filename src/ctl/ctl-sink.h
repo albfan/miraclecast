@@ -64,6 +64,10 @@ struct ctl_sink {
 
     struct rtsp *rtsp;
 
+    /* pending keyframe request, see sink_idr_fn() */
+    sd_event_source *idr_source;
+    unsigned int idr_count;
+
     bool connected : 1;
     bool hup : 1;
 

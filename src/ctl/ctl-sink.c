@@ -167,6 +167,94 @@ bool check_rtsp_option(struct rtsp_message *m, char *option) {
 	return rtsp_message_read(m, "{<>}", option) >= 0;
 }
 
+/*
+ * The player needs a keyframe (IDR) before it can show anything. The source
+ * sends one when the stream starts, but if the player is not listening yet, or
+ * if packets get lost, it is missed and no other one follows. Thus, request
+ * new ones (M13) a few times after PLAY: 1s, 2s, 4s, 8s and 16s into the stream.
+ */
+#define SINK_IDR_REQUESTS 5
+
+static int sink_idr_fn(sd_event_source *source, uint64_t usec, void *data);
+
+static void sink_stop_idr(struct ctl_sink *s)
+{
+	if (!s->idr_source)
+		return;
+
+	sd_event_source_set_enabled(s->idr_source, SD_EVENT_OFF);
+	sd_event_source_unref(s->idr_source);
+	s->idr_source = NULL;
+}
+
+static void sink_schedule_idr(struct ctl_sink *s)
+{
+	uint64_t usec;
+	int r;
+
+	sink_stop_idr(s);
+
+	if (s->idr_count >= SINK_IDR_REQUESTS)
+		return;
+
+	/* wait as long as the stream has been running, but at least 1s */
+	usec = s->idr_count ? 1ULL << (s->idr_count - 1) : 1;
+	usec *= 1000ULL * 1000ULL;
+	r = sd_event_add_time(s->event,
+			      &s->idr_source,
+			      CLOCK_MONOTONIC,
+			      shl_now(CLOCK_MONOTONIC) + usec,
+			      0,
+			      sink_idr_fn,
+			      s);
+	if (r < 0)
+		cli_vERR(r);
+}
+
+static int sink_idr_fn(sd_event_source *source, uint64_t usec, void *data)
+{
+	_rtsp_message_unref_ struct rtsp_message *req = NULL;
+	struct ctl_sink *s = data;
+	int r;
+
+	++s->idr_count;
+	sink_schedule_idr(s);
+
+	r = rtsp_message_new_request(s->rtsp,
+				     &req,
+				     "SET_PARAMETER",
+				     "rtsp://localhost/wfd1.0");
+	if (r < 0)
+		return cli_ERR(r);
+
+	r = rtsp_message_append(req, "{&}", "wfd_idr_request");
+	if (r < 0)
+		return cli_ERR(r);
+
+	rtsp_message_seal(req);
+	cli_debug("OUTGOING: %s\n", rtsp_message_get_raw(req));
+
+	r = rtsp_call_async(s->rtsp, req, sink_req_fn, NULL, 0, NULL);
+	if (r < 0)
+		cli_vERR(r);
+
+	return 0;
+}
+
+static int sink_play_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
+{
+	struct ctl_sink *s = data;
+
+	cli_debug("INCOMING: %s\n", rtsp_message_get_raw(m));
+
+	if (rtsp_message_is_reply(m, RTSP_CODE_OK, NULL)) {
+		s->idr_count = 0;
+		sink_schedule_idr(s);
+	}
+
+	return 0;
+}
+
 static int sink_setup_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
 {
 	_rtsp_message_unref_ struct rtsp_message *rep = NULL;
@@ -206,7 +294,7 @@ static int sink_setup_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
 	rtsp_message_seal(rep);
 	cli_debug("OUTGOING: %s\n", rtsp_message_get_raw(rep));
 
-	r = rtsp_call_async(s->rtsp, rep, sink_req_fn, NULL, 0, NULL);
+	r = rtsp_call_async(s->rtsp, rep, sink_play_fn, s, 0, NULL);
 	if (r < 0)
 		return cli_ERR(r);
 
@@ -524,6 +612,7 @@ static void sink_close(struct ctl_sink *s)
 	if (!s || s->fd < 0)
 		return;
 
+	sink_stop_idr(s);
 	rtsp_remove_match(s->rtsp, sink_rtsp_fn, s);
 	rtsp_detach_event(s->rtsp);
 	rtsp_unref(s->rtsp);
