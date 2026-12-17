@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+#
+# miracle-gui - small GTK front end to run a MiracleCast sink.
+#
+# Runs as the desktop user. The privileged part (miracle-wifid and
+# miracle-sinkctl, which need root on the system bus) is started once per
+# session through pkexec with res/miracle-gui-helper, on a pty owned by this
+# process, so sinkctl's output can be followed and commands sent to it.
+# The video is received and shown in this window. Needs GTK 4.20 or later.
+#
+
+import fcntl
+import os
+import pty
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import termios
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gst", "1.0")
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Gst, GstVideo, Gtk  # noqa: E402
+
+APP_ID = "org.freedesktop.miracle.Gui"
+RTP_PORT = 7236
+# after this long without a picture, tell the user
+PICTURE_TIMEOUT = 20
+RES_DIR = os.path.dirname(os.path.realpath(__file__))
+REPO_DIR = os.path.dirname(RES_DIR)
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[=>]")
+PROMPT_RE = re.compile(r"\[sinkctl\] # ?")
+LINK_RE = re.compile(r"\[ADD\] Link: (\S+)")
+PEER_RE = re.compile(r"Peer: (\S+)")
+RES_RE = re.compile(r"SINK set resolution (\d+x\d+)")
+
+
+def find_binary(build_rel, name):
+    """Prefer the binary from this tree's build dir, else the one on PATH."""
+    candidate = os.path.join(REPO_DIR, "build", build_rel)
+    if os.access(candidate, os.X_OK):
+        return candidate
+    return shutil.which(name)
+
+
+def ifname_for_index(index):
+    """Map a link label like "2" (an ifindex) to an interface name."""
+    try:
+        for name in os.listdir("/sys/class/net"):
+            with open(f"/sys/class/net/{name}/ifindex") as f:
+                if f.read().strip() == index:
+                    return name
+    except OSError:
+        pass
+    return None
+
+
+def radio_state():
+    """Return (ok, text) for the Wi-Fi radio according to rfkill."""
+    try:
+        out = subprocess.run(["rfkill", "list", "wifi"], capture_output=True,
+                             text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, "rfkill not available"
+    if not out.strip():
+        return False, "no Wi-Fi device found"
+    if "Hard blocked: yes" in out:
+        return False, "blocked by hardware switch"
+    if "Soft blocked: yes" in out:
+        return False, "switched off (airplane mode?)"
+    return True, "on"
+
+
+def wifi_in_use():
+    """Return [(interface, connection name)] NetworkManager is using."""
+    try:
+        out = subprocess.run(
+            ["nmcli", "-t", "-e", "no", "-f", "DEVICE,TYPE,STATE,CONNECTION",
+             "device"], capture_output=True, text=True, timeout=5,
+            env={**os.environ, "LC_ALL": "C"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    used = []
+    for line in out.splitlines():
+        fields = line.split(":", 3)
+        if len(fields) == 4 and fields[1] == "wifi" \
+                and fields[2].startswith("connect"):
+            used.append((fields[0], fields[3]))
+    return used
+
+
+def take_terminal():
+    """Make stdin the child's controlling terminal.
+
+    Closing our end then hangs up everything the helper started.
+    """
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def first_element(*names):
+    """Return the first of these GStreamer elements that is installed."""
+    return next((n for n in names if Gst.ElementFactory.find(n)), None)
+
+
+class Stream:
+    """Receives the RTP stream sent by the source and decodes it.
+
+    on_frame(texture) and on_error(text) are called on the main thread.
+    """
+
+    def __init__(self, port, audio, on_frame, on_error, log):
+        self.on_frame = on_frame
+        self.on_error = on_error
+        self.log = log
+        self.caps = None
+        self.lock = threading.Lock()
+        self.next_texture = None
+
+        # Fedora's ffmpeg-free has no avdec_h264
+        h264 = first_element("avdec_h264", "vah264dec", "openh264dec")
+        if not h264:
+            raise RuntimeError("No H.264 decoder is installed for GStreamer.")
+        aac = first_element("avdec_aac", "fdkaacdec", "faad")
+        if audio and not aac:
+            log("[video] no AAC decoder installed, playing without sound")
+
+        # sync=false, drop=true: show the newest picture right away; for
+        # screen mirroring low latency matters more than A/V sync
+        desc = (f"udpsrc name=src port={port} reuse=false "
+                "caps=\"application/x-rtp, media=video, "
+                "clock-rate=90000, encoding-name=MP2T\" "
+                "! rtpjitterbuffer latency=100 ! rtpmp2tdepay "
+                "! tsdemux name=demux "
+                "queue name=video max-size-buffers=0 max-size-time=0 "
+                f"! h264parse ! {h264} ! videoconvert "
+                "! appsink name=sink caps=video/x-raw,format=I420 sync=false "
+                "max-buffers=1 drop=true emit-signals=true")
+        log(f"[video] {desc}")
+        self.port = port
+        self.pipeline = Gst.parse_launch(desc)
+        self.inputs = {
+            "video": self._input_pad(self.pipeline.get_by_name("video"))}
+        self.audio_desc = None
+        if audio and aac:
+            # WFD AAC is always 48kHz; without saying so, the sound device is
+            # first opened at 1Hz if no audio has been sent yet
+            self.audio_desc = ("queue max-size-buffers=0 max-size-time=0 "
+                               f"! aacparse ! audio/mpeg,rate=48000 ! {aac} "
+                               "! audioconvert ! audioresample "
+                               "! autoaudiosink")
+        self.pipeline.get_by_name("demux").connect("pad-added",
+                                                   self._on_demux_pad)
+        self.pipeline.get_by_name("sink").connect("new-sample",
+                                                  self._on_sample)
+        self.bus = self.pipeline.get_bus()
+        self.bus.add_signal_watch()
+        self.bus.connect("message::error", self._on_message)
+        self.bus.connect("message::warning", self._on_message)
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def stop(self):
+        self.on_frame = self.on_error = None
+        self.bus.remove_signal_watch()
+        self.pipeline.set_state(Gst.State.NULL)
+
+    @staticmethod
+    def _input_pad(element):
+        # the demuxer ends its old pads when it replaces them, which must not
+        # end the playback
+        pad = element.get_static_pad("sink")
+        pad.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, lambda _pad, info:
+                      Gst.PadProbeReturn.DROP
+                      if info.get_event().type == Gst.EventType.EOS
+                      else Gst.PadProbeReturn.OK)
+        return pad
+
+    def _on_message(self, _bus, msg):
+        is_error = msg.type == Gst.MessageType.ERROR
+        err, debug = msg.parse_error() if is_error else msg.parse_warning()
+        self.log(f"[video] {msg.src.get_name()}: {err.message} ({debug})")
+        if is_error and self.on_error:
+            if msg.src == self.pipeline.get_by_name("src") \
+                    and err.matches(Gst.ResourceError.quark(),
+                                    Gst.ResourceError.SETTINGS):
+                self.on_error(f"UDP port {self.port} can't be used. Is "
+                              "another Miracast receiver running?")
+            else:
+                self.on_error(err.message)
+
+    # The three methods below run on GStreamer's streaming thread.
+
+    def _on_demux_pad(self, _demux, pad):
+        # Called again with new pads when the source changes what it sends,
+        # for example when it starts to send audio.
+        caps = (pad.get_current_caps() or pad.query_caps(None)).to_string()
+        if caps.startswith("video/x-h264"):
+            target = self.inputs["video"]
+        elif caps.startswith("audio/mpeg") and self.audio_desc:
+            # The audio output is added only now and starts up on its own
+            # (async-handling): the picture must not wait for the first sound.
+            if "audio" not in self.inputs:
+                audio = Gst.parse_bin_from_description(self.audio_desc, True)
+                audio.set_property("async-handling", True)
+                self.inputs["audio"] = self._input_pad(audio)
+                self.pipeline.add(audio)
+                audio.sync_state_with_parent()
+            target = self.inputs["audio"]
+        else:
+            return
+        old = target.get_peer()
+        if old:
+            old.unlink(target)
+        pad.link(target)
+
+    def _on_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.EOS
+        texture = self._texture(sample)
+        with self.lock:
+            idle = self.next_texture is None
+            self.next_texture = texture
+        if idle:
+            GLib.idle_add(self._show, priority=GLib.PRIORITY_DEFAULT)
+        return Gst.FlowReturn.OK
+
+    def _texture(self, sample):
+        # I420 is what the decoder produces; GTK converts it on the GPU,
+        # which takes half the CPU time of converting it to RGB here
+        caps = sample.get_caps()
+        if self.caps is None or not caps.is_equal(self.caps):
+            self.info = GstVideo.VideoInfo.new_from_caps(caps)
+            color = self.info.colorimetry
+            cicp = Gdk.CicpParams()
+            cicp.set_color_primaries(1)     # BT.709
+            cicp.set_transfer_function(13)  # sRGB
+            cicp.set_matrix_coefficients(
+                6 if color.matrix == GstVideo.VideoColorMatrix.BT601 else 1)
+            cicp.set_range(
+                Gdk.CicpRange.FULL
+                if color.range == getattr(GstVideo.VideoColorRange, "0_255")
+                else Gdk.CicpRange.NARROW)
+            self.color_state = cicp.build_color_state()
+            self.caps = caps
+
+        buf = sample.get_buffer()
+        builder = Gdk.MemoryTextureBuilder()
+        builder.set_bytes(GLib.Bytes.new(buf.extract_dup(0, buf.get_size())))
+        builder.set_format(Gdk.MemoryFormat.G8_B8_R8_420)
+        builder.set_color_state(self.color_state)
+        builder.set_width(self.info.width)
+        builder.set_height(self.info.height)
+        for plane in range(3):
+            builder.set_offset(plane, self.info.offset[plane])
+            builder.set_stride_for_plane(plane, self.info.stride[plane])
+        return builder.build()
+
+    def _show(self):
+        with self.lock:
+            texture, self.next_texture = self.next_texture, None
+        if self.on_frame:
+            self.on_frame(texture)
+        return GLib.SOURCE_REMOVE
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Miracast receiver")
+        self.set_default_size(520, 760)
+
+        self.proc = None
+        self.master_fd = None
+        self.watch_id = None
+        self.buf = ""
+        self.links = []
+        self.link = None
+        self.tried_manage = False
+        self.closing = False
+        self.failure = None
+        self.hangup_id = None
+        self.stream = None
+        self.picture_id = None
+        self.setup_size = None
+
+        self.wifid = find_binary("src/wifi/miracle-wifid", "miracle-wifid")
+        self.sinkctl = find_binary("src/ctl/miracle-sinkctl",
+                                   "miracle-sinkctl")
+        # from a source tree the helper sits next to this script; once
+        # installed it is in <prefix>/libexec, covered by a polkit policy
+        self.helper = os.path.join(RES_DIR, "miracle-gui-helper")
+        if not os.path.exists(self.helper):
+            self.helper = os.path.join(os.path.dirname(RES_DIR), "libexec",
+                                       "miracle-gui-helper")
+
+        self._build_ui()
+        self.connect("close-request", self._on_close_request)
+
+        self._refresh_radio()
+        GLib.timeout_add_seconds(3, self._refresh_radio)
+        self._set_state("idle")
+        self._log(f"[gui] wifid:   {self.wifid}")
+        self._log(f"[gui] sinkctl: {self.sinkctl}")
+        self._log(f"[gui] helper:  {self.helper}")
+
+    # ---------------------------------------------------------------- UI
+
+    def _build_ui(self):
+        self.view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.view.add_top_bar(header)
+        self.toasts = Adw.ToastOverlay()
+        self.view.set_content(self.toasts)
+        self.set_content(self.view)
+        self.pages = Gtk.Stack()
+        self.toasts.set_child(self.pages)
+
+        scroller = Gtk.ScrolledWindow(vexpand=True,
+                                      hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.pages.add_named(scroller, "setup")
+
+        # Video
+        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN)
+        self.picture.add_css_class("cast-video")
+        css = Gtk.CssProvider()
+        css.load_from_string(".cast-video { background: black; }")
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.pages.add_named(self.picture, "video")
+
+        self.video_stop = Gtk.Button(label="Stop", visible=False)
+        self.video_stop.add_css_class("destructive-action")
+        self.video_stop.connect("clicked", self._on_button)
+        header.pack_start(self.video_stop)
+        self.video_full = Gtk.Button(icon_name="view-fullscreen-symbolic",
+                                     tooltip_text="Full screen (F11)",
+                                     visible=False)
+        self.video_full.connect("clicked", self._toggle_fullscreen)
+        header.pack_end(self.video_full)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda _g, n, _x, _y:
+                      self._toggle_fullscreen() if n == 2 else None)
+        self.picture.add_controller(click)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+        self.connect("notify::fullscreened", self._on_fullscreened)
+        clamp = Adw.Clamp(maximum_size=560)
+        scroller.set_child(clamp)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                      margin_top=18, margin_bottom=18,
+                      margin_start=12, margin_end=12)
+        clamp.set_child(box)
+
+        # Status
+        status = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.status_icon = Gtk.Image(pixel_size=64)
+        self.status_title = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.status_title.add_css_class("title-2")
+        self.status_sub = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.status_sub.add_css_class("dim-label")
+        for w in (self.status_icon, self.status_title, self.status_sub):
+            status.append(w)
+        box.append(status)
+
+        self.button = Gtk.Button(halign=Gtk.Align.CENTER)
+        self.button.add_css_class("pill")
+        self.button.connect("clicked", self._on_button)
+        box.append(self.button)
+
+        # Settings
+        group = Adw.PreferencesGroup(title="Setup")
+        box.append(group)
+
+        self.radio_row = Adw.ActionRow(title="Wi-Fi radio")
+        self.radio_btn = Gtk.Button(label="Turn on",
+                                    valign=Gtk.Align.CENTER)
+        self.radio_btn.connect("clicked", self._on_unblock)
+        self.radio_row.add_suffix(self.radio_btn)
+        group.add(self.radio_row)
+
+        self.link_model = Gtk.StringList()
+        self.link_row = Adw.ComboRow(title="Wi-Fi link",
+                                     subtitle="Detected when started",
+                                     model=self.link_model)
+        group.add(self.link_row)
+
+        self.name_row = Adw.EntryRow(title="Name shown on Windows")
+        self.name_row.set_text(socket.gethostname().split(".")[0])
+        group.add(self.name_row)
+
+        self.audio_row = Adw.SwitchRow(title="Audio", active=True)
+        group.add(self.audio_row)
+
+        self.debug_row = Adw.SwitchRow(
+            title="Debug logging",
+            subtitle="Verbose logs from the Wi-Fi and pairing services")
+        group.add(self.debug_row)
+
+        # Log
+        expander = Gtk.Expander(label="Log")
+        box.append(expander)
+        log_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        expander.set_child(log_box)
+
+        self.log_view = Gtk.TextView(editable=False, monospace=True,
+                                     cursor_visible=False,
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                     top_margin=6, bottom_margin=6,
+                                     left_margin=6, right_margin=6)
+        self.log_buf = self.log_view.get_buffer()
+        self.log_end = self.log_buf.create_mark(
+            None, self.log_buf.get_end_iter(), False)
+        log_scroll = Gtk.ScrolledWindow(min_content_height=260)
+        log_scroll.add_css_class("card")
+        log_scroll.set_child(self.log_view)
+        log_box.append(log_scroll)
+
+        copy = Gtk.Button(label="Copy log", halign=Gtk.Align.END)
+        copy.connect("clicked", self._on_copy)
+        log_box.append(copy)
+
+    def _shown_name(self):
+        return (re.sub(r"\s+", "-", self.name_row.get_text().strip())
+                or "this computer")
+
+    def _set_state(self, state, detail=None):
+        self.state = state
+        name = self._shown_name()
+        table = {
+            "idle": ("video-display-symbolic", "Receiver stopped",
+                     "Press Start, then cast from Windows with Win+K."),
+            "starting": ("content-loading-symbolic", "Starting…",
+                         "Enter your password to start the Wi-Fi Direct services."),
+            "ready": ("content-loading-symbolic", "Looking for Wi-Fi link…",
+                      "Waiting for miracle-wifid to report a Wi-Fi link."),
+            "waiting": ("network-wireless-symbolic", "Ready to receive",
+                        detail or f"On Windows press Win+K and pick “{name}”."),
+            "pairing": ("network-wireless-acquiring-symbolic", "Pairing…",
+                        detail or "Accept the connection on Windows if asked."),
+            "connected": ("network-wireless-connected-symbolic", "Connected",
+                          "Negotiating the stream with Windows…"),
+            "streaming": ("emblem-ok-symbolic", "Receiving",
+                          detail or "Waiting for the first picture…"),
+            "stopping": ("content-loading-symbolic", "Stopping…", ""),
+            "error": ("dialog-error-symbolic", "Something went wrong",
+                      detail or "See the log below."),
+        }
+        icon, title, sub = table[state]
+        self.status_icon.set_from_icon_name(icon)
+        self.status_title.set_label(title)
+        self.status_sub.set_label(sub)
+
+        running = state not in ("idle", "error")
+        self.button.set_label("Stop" if running else "Start")
+        self.button.set_sensitive(state != "stopping")
+        for cls in ("suggested-action", "destructive-action"):
+            self.button.remove_css_class(cls)
+        self.button.add_css_class("destructive-action" if running
+                                  else "suggested-action")
+        for row in (self.audio_row, self.debug_row, self.link_row):
+            row.set_sensitive(not running or row is self.link_row
+                              and state == "ready")
+
+    def _log(self, line):
+        self.log_buf.insert(self.log_buf.get_end_iter(), line + "\n")
+        # keep the buffer bounded
+        lines = self.log_buf.get_line_count()
+        if lines > 5000:
+            start = self.log_buf.get_start_iter()
+            cut = self.log_buf.get_iter_at_line(lines - 4000)[1]
+            self.log_buf.delete(start, cut)
+        self.log_view.scroll_mark_onscreen(self.log_end)
+
+    def _toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text))
+
+    # ------------------------------------------------------------- radio
+
+    def _refresh_radio(self):
+        ok, text = radio_state()
+        self.radio_row.set_subtitle(text)
+        self.radio_btn.set_visible(ok is False and "hardware" not in text
+                                   and "no Wi-Fi" not in text)
+        if ok is False and self.state in ("waiting", "pairing", "connected",
+                                          "streaming"):
+            # the link does not recover from this by itself
+            self._fail("Wi-Fi was switched off (airplane mode), which ended "
+                       "the session. Turn it back on and press Start.")
+        return GLib.SOURCE_CONTINUE
+
+    def _on_unblock(self, _btn):
+        r = subprocess.run(["rfkill", "unblock", "wifi"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            self._toast("Could not turn the radio on: "
+                        + (r.stderr.strip() or "rfkill failed"))
+        self._refresh_radio()
+
+    # --------------------------------------------------------- lifecycle
+
+    def _on_button(self, _btn):
+        if self.state not in ("idle", "error"):
+            self._stop()
+            return
+        used = wifi_in_use()
+        if used:
+            self._ask_switch(used)
+        else:
+            self._start()
+
+    def _ask_switch(self, used):
+        what = ", ".join(f"{dev} is connected to “{name}”" if name
+                         else f"{dev} is in use" for dev, name in used)
+        dialog = Adw.AlertDialog(
+            heading="Switch Wi-Fi to Miracast?",
+            body=f"{what}. The Wi-Fi card can't do both at once, so this "
+                 "connection is cut while the receiver runs. It is restored "
+                 "when you press Stop.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("switch", "Switch to Miracast")
+        dialog.set_response_appearance("switch",
+                                       Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_switch_response)
+        dialog.present(self)
+
+    def _on_switch_response(self, _dialog, response):
+        if response == "switch" and self.state in ("idle", "error"):
+            self._start()
+
+    def _start(self):
+        missing = [n for n, p in (("miracle-wifid", self.wifid),
+                                  ("miracle-sinkctl", self.sinkctl))
+                   if not p]
+        if missing:
+            self._set_state("error", "Not found: " + ", ".join(missing)
+                            + ". Build the project first (ninja -C build).")
+            return
+        if not shutil.which("pkexec"):
+            self._set_state("error", "pkexec is not installed.")
+            return
+
+        ok, text = radio_state()
+        if ok is False:
+            self._on_unblock(None)
+
+        self.failure = None
+        self.links = []
+        self.link = None
+        self.tried_manage = False
+        self.link_model.splice(0, self.link_model.get_n_items(), [])
+        self.link_row.set_subtitle("Detected when started")
+
+        cmd = ["pkexec", self.helper, self.wifid, self.sinkctl, str(RTP_PORT),
+               "1" if self.debug_row.get_active() else "0"]
+
+        master, slave = pty.openpty()
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=slave, stdout=slave,
+                                         stderr=slave, start_new_session=True,
+                                         close_fds=True,
+                                         preexec_fn=take_terminal)
+        except OSError as e:
+            os.close(master)
+            os.close(slave)
+            self._set_state("error", f"Could not start pkexec: {e}")
+            return
+        os.close(slave)
+        os.set_blocking(master, False)
+        self.master_fd = master
+        self.buf = ""
+        self.watch_id = GLib.unix_fd_add_full(
+            GLib.PRIORITY_DEFAULT, master,
+            GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+            self._on_output)
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, self.proc.pid,
+                             self._on_exit)
+        self._set_state("starting")
+
+    def _stop(self):
+        self._stop_video()
+        if not self.proc:
+            self._set_state("idle")
+            return
+        self._set_state("stopping")
+        self._send("quit")
+        # if sinkctl does not react, hang up its terminal
+        if self.hangup_id is None:
+            self.hangup_id = GLib.timeout_add_seconds(8, self._hangup)
+
+    def _fail(self, reason):
+        """Shut the session down and show reason once it has ended."""
+        if self.failure is None:
+            self.failure = reason
+            self._stop()
+
+    def _hangup(self):
+        self.hangup_id = None
+        if self.proc and self.master_fd is not None:
+            self._log("[gui] no reply to quit, closing the terminal")
+            self._close_pty()
+        return GLib.SOURCE_REMOVE
+
+    def _close_pty(self):
+        if self.watch_id:
+            GLib.source_remove(self.watch_id)
+            self.watch_id = None
+        if self.master_fd is not None:
+            os.close(self.master_fd)
+            self.master_fd = None
+
+    def _on_exit(self, _pid, status):
+        code = os.waitstatus_to_exitcode(status) if status else 0
+        self._drain()
+        self._close_pty()
+        self._stop_video()
+        self.proc = None
+        if self.hangup_id is not None:
+            # must not fire into the next session
+            GLib.source_remove(self.hangup_id)
+            self.hangup_id = None
+        if self.closing:
+            self.get_application().quit()
+            return
+        if self.failure:
+            self._set_state("error", self.failure)
+        elif code in (126, 127) and self.state == "starting":
+            self._set_state("idle")
+            self._toast("Authentication cancelled")
+        elif self.state in ("stopping", "idle"):
+            self._set_state("idle")
+        else:
+            self._log(f"[gui] helper exited with status {code}")
+            if self.state != "error":
+                self._set_state("error",
+                                f"The receiver stopped (exit status {code}). "
+                                "See the log below.")
+
+    def _on_close_request(self, _win):
+        if self.proc:
+            self.closing = True
+            self._stop()
+            self.set_visible(False)
+            # don't linger in the background if the helper never exits
+            GLib.timeout_add_seconds(15, self.get_application().quit)
+            return True
+        return False
+
+    # ------------------------------------------------------------- video
+
+    def _start_video(self):
+        if self.stream:
+            return
+        try:
+            self.stream = Stream(RTP_PORT, self.audio_row.get_active(),
+                                 self._on_frame, self._on_video_error,
+                                 self._log)
+        except (RuntimeError, GLib.Error) as e:
+            self._fail(f"The video player could not be started: {e}")
+
+    def _stop_video(self):
+        self._cancel_picture_timeout()
+        if self.stream:
+            self.stream.stop()
+            self.stream = None
+        if self.pages.get_visible_child_name() == "video":
+            self.pages.set_visible_child_name("setup")
+            self.picture.set_paintable(None)
+            self.video_stop.set_visible(False)
+            self.video_full.set_visible(False)
+            self.unfullscreen()
+            self.set_default_size(*self.setup_size)
+
+    def _on_frame(self, texture):
+        self.picture.set_paintable(texture)
+        if self.pages.get_visible_child_name() == "video":
+            return
+        self._cancel_picture_timeout()
+        self._log(f"[video] showing {texture.get_width()}x"
+                  f"{texture.get_height()}")
+        self.setup_size = self.get_default_size()
+        self.set_default_size(1120, 680)
+        self.pages.set_visible_child_name("video")
+        self.video_stop.set_visible(True)
+        self.video_full.set_visible(True)
+
+    def _on_video_error(self, text):
+        self._fail(f"The video stopped: {text}")
+
+    def _expect_picture(self):
+        self._cancel_picture_timeout()
+        if self.pages.get_visible_child_name() != "video":
+            self.picture_id = GLib.timeout_add_seconds(PICTURE_TIMEOUT,
+                                                       self._on_no_picture)
+
+    def _cancel_picture_timeout(self):
+        if self.picture_id is not None:
+            GLib.source_remove(self.picture_id)
+            self.picture_id = None
+
+    def _on_no_picture(self):
+        self.picture_id = None
+        self._set_state("streaming", "Connected, but no picture has arrived. "
+                        "Disconnect on Windows, then connect again.")
+        return GLib.SOURCE_REMOVE
+
+    def _toggle_fullscreen(self, *_args):
+        if self.is_fullscreen():
+            self.unfullscreen()
+        else:
+            self.fullscreen()
+
+    def _on_fullscreened(self, *_args):
+        full = self.is_fullscreen()
+        self.view.set_reveal_top_bars(not full)
+        # the source draws its own mouse pointer into the picture
+        self.picture.set_cursor_from_name("none" if full else None)
+        if full:
+            self._toast("Press Esc to leave full screen")
+
+    def _on_key(self, _ctl, key, _code, _mods):
+        if key == Gdk.KEY_Escape and self.is_fullscreen():
+            self.unfullscreen()
+        elif key == Gdk.KEY_F11 \
+                and self.pages.get_visible_child_name() == "video":
+            self._toggle_fullscreen()
+        else:
+            return Gdk.EVENT_PROPAGATE
+        return Gdk.EVENT_STOP
+
+    # ----------------------------------------------------------- sinkctl
+
+    def _send(self, command):
+        if self.master_fd is None:
+            return
+        self._log(f"> {command}")
+        try:
+            os.write(self.master_fd, (command + "\n").encode())
+        except OSError:
+            pass
+
+    def _drain(self):
+        while self.master_fd is not None:
+            try:
+                data = os.read(self.master_fd, 65536)
+            except (BlockingIOError, OSError):
+                break
+            if not data:
+                break
+            self._feed(data)
+            break
+
+    def _on_output(self, fd, cond):
+        try:
+            data = os.read(fd, 65536)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        except OSError:
+            data = b""
+        if not data:
+            self.watch_id = None
+            return GLib.SOURCE_REMOVE
+        self._feed(data)
+        return GLib.SOURCE_CONTINUE
+
+    def _feed(self, data):
+        self.buf += data.decode("utf-8", "replace")
+        *lines, self.buf = self.buf.split("\n")
+        for raw in lines:
+            line = PROMPT_RE.sub("", ANSI_RE.sub("", raw)).replace("\r", "")
+            line = line.rstrip()
+            if line:
+                self._log(line)
+                self._parse(line)
+
+    def _parse(self, line):
+        if line.startswith("[gui] error: "):
+            # the helper exits by itself after this
+            self.failure = self.failure or line[len("[gui] error: "):]
+            return
+        if self.state == "stopping":
+            return
+        if "does not support P2P" in line or "P2P support disabled" in line:
+            self._fail("Wi-Fi Direct could not be started: the Wi-Fi card is "
+                       "in use by another program or does not support it.")
+            return
+        m = LINK_RE.search(line)
+        if m:
+            label = m.group(1)
+            if label not in self.links:
+                self.links.append(label)
+                ifname = ifname_for_index(label)
+                self.link_model.append(f"{label} ({ifname})" if ifname
+                                       else label)
+                self.link_row.set_subtitle("")
+            if self.link is None:
+                # give a moment for further links, then use the selection
+                GLib.timeout_add(700, self._run_selected_link)
+            return
+
+        if line.startswith("[gui] starting") and "sinkctl" in line:
+            self._set_state("ready")
+        elif "now running on link" in line:
+            self._set_friendly_name()
+            self._set_state("waiting")
+        elif re.search(r"link \S+ not managed", line) and not self.tried_manage:
+            self.tried_manage = True
+            self._send(f"set-managed {self.link} yes")
+            GLib.timeout_add(1000, lambda: (self._send(f"run {self.link}"),
+                                            GLib.SOURCE_REMOVE)[1])
+        elif "[PROV]" in line or "[GO NEG]" in line:
+            peer = PEER_RE.search(line)
+            self._set_state("pairing", f"Pairing with {peer.group(1)}. "
+                            "This can take up to 30 seconds."
+                            if peer else None)
+        elif "[FAIL]" in line or "[TIMEOUT]" in line:
+            self._set_state("waiting", "Pairing failed. Cancel it on Windows, "
+                            f"then pick “{self._shown_name()}” again.")
+        elif "[CONNECT]" in line or "SINK connected" in line:
+            self._set_state("connected")
+            # listen before the source starts sending: the first picture is
+            # the one everything after it builds on
+            self._start_video()
+        elif RES_RE.search(line):
+            res = RES_RE.search(line).group(1)
+            self._set_state("streaming",
+                            f"{res}. Waiting for the first picture…")
+            self._expect_picture()
+        elif ("SINK disconnected" in line or "[DISCONNECT]" in line) \
+                and self.state not in ("stopping", "idle"):
+            self._stop_video()
+            self._set_state("waiting")
+        elif "P2P_FIND failed" in line:
+            ok, _ = radio_state()
+            if ok is False:
+                self._toast("The Wi-Fi radio is off")
+        elif "Must run as root" in line or "cannot connect to system bus" in line:
+            self._fail(line)
+
+    def _run_selected_link(self):
+        if (self.link is not None or not self.links
+                or self.master_fd is None or self.state == "stopping"):
+            return GLib.SOURCE_REMOVE
+        idx = self.link_row.get_selected()
+        if idx == Gtk.INVALID_LIST_POSITION or idx >= len(self.links):
+            idx = 0
+        self.link = self.links[idx]
+        self._send(f"run {self.link}")
+        return GLib.SOURCE_REMOVE
+
+    def _set_friendly_name(self):
+        name = re.sub(r"\s+", "-", self.name_row.get_text().strip())
+        if name and self.link:
+            self._send(f"set-friendly-name {self.link} {name}")
+
+    # ------------------------------------------------------------- misc
+
+    def _on_copy(self, _btn):
+        start, end = self.log_buf.get_bounds()
+        self.get_clipboard().set(self.log_buf.get_text(start, end, False))
+        self._toast("Log copied")
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        win = self.get_active_window() or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    if os.geteuid() == 0:
+        sys.exit("Run miracle-gui as your normal user; "
+                 "it asks for the password itself.")
+    Gst.init(None)
+    sys.exit(App().run(sys.argv))

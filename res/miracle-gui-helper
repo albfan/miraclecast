@@ -1,0 +1,128 @@
+#!/bin/bash
+#
+# miracle-gui-helper - privileged half of miracle-gui.
+#
+# Started by miracle-gui through pkexec. Unblocks the Wi-Fi radio, takes the
+# card from NetworkManager and starts miracle-wifid (unless one is already
+# running), then runs miracle-sinkctl in the foreground on the GUI's pty.
+# When sinkctl exits (the GUI sends "quit" or closes the pty) the wifid
+# started here is stopped and NetworkManager gets the card back.
+#
+# The video itself is received and shown by miracle-gui, on UDP port <port>.
+#
+# Usage: miracle-gui-helper <wifid> <sinkctl> <port> <debug 0|1>
+#
+
+set -u
+
+usage() {
+  echo "usage: $0 <wifid> <sinkctl> <port> <debug 0|1>" >&2
+  exit 2
+}
+
+[ $# -eq 4 ] || usage
+
+WIFID=$1
+SINKCTL=$2
+PORT=$3
+DEBUG=$4
+
+[[ $PORT =~ ^[0-9]{1,5}$ && $DEBUG =~ ^[01]$ ]] || usage
+
+for bin in "$WIFID" "$SINKCTL"; do
+  if [ ! -x "$bin" ]; then
+    echo "[gui] not executable: $bin" >&2
+    exit 1
+  fi
+done
+
+wifid_on_bus() {
+  busctl --system status org.freedesktop.miracle.wifi >/dev/null 2>&1
+}
+
+# "[gui] error: ..." lines are shown by miracle-gui as the failure reason
+die() {
+  echo "[gui] error: $*"
+  exit 1
+}
+
+started_wifid=''
+released=()
+
+# NetworkManager and its wpa_supplicant hold the card's only P2P device, so
+# miracle-wifid cannot use Wi-Fi Direct until they let go of the interface.
+# This drops the current Wi-Fi connection; cleanup() hands the card back.
+release_wifi() {
+  local dev
+  command -v nmcli >/dev/null || return 0
+  while read -r dev; do
+    echo "[gui] taking $dev from NetworkManager (Wi-Fi connection pauses)"
+    released+=("$dev")
+    nmcli device set "$dev" managed no || die "NetworkManager did not release $dev"
+  done < <(LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null |
+           awk -F: '$2 == "wifi" && $3 != "unmanaged" { print $1 }')
+  [ ${#released[@]} -gt 0 ] || return 0
+
+  for _ in $(seq 15); do
+    p2p_device_present || return 0
+    sleep 0.2
+  done
+  echo "[gui] P2P device still held, restarting the system wpa_supplicant"
+  systemctl try-restart wpa_supplicant
+  sleep 1
+}
+
+p2p_device_present() {
+  iw dev 2>/dev/null | grep -q 'type P2P-device'
+}
+
+cleanup() {
+  local dev
+  trap '' TERM INT HUP
+  if [ -n "$started_wifid" ]; then
+    echo "[gui] stopping miracle-wifid"
+    kill "$started_wifid" 2>/dev/null
+    for _ in $(seq 20); do
+      kill -0 "$started_wifid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL "$started_wifid" 2>/dev/null
+    # wifid's private wpa_supplicant must not outlive it
+    pkill -f 'wpa_supplicant -c /run/miracle/wifi/' 2>/dev/null
+  fi
+  for dev in "${released[@]}"; do
+    echo "[gui] giving $dev back to NetworkManager"
+    nmcli device set "$dev" managed yes
+  done
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT HUP
+
+# without a terminal sinkctl ignores its stdin and could never be stopped
+[ -t 0 ] || die "no terminal, was the receiver already stopped?"
+pgrep -x miracle-sinkctl >/dev/null && die "another miracle-sinkctl is already running"
+
+rfkill unblock wifi 2>/dev/null
+
+if wifid_on_bus; then
+  echo "[gui] miracle-wifid already running, using it"
+else
+  release_wifi
+  echo "[gui] starting $WIFID"
+  wifid_args=()
+  [ "$DEBUG" = 1 ] && wifid_args+=(--log-level debug)
+  "$WIFID" "${wifid_args[@]}" > >(trap '' HUP; exec sed -u 's/^/[wifid] /') 2>&1 &
+  started_wifid=$!
+  for _ in $(seq 50); do
+    wifid_on_bus && break
+    kill -0 "$started_wifid" 2>/dev/null || die "miracle-wifid exited during startup"
+    sleep 0.2
+  done
+  wifid_on_bus || die "miracle-wifid did not appear on the system bus"
+fi
+
+sinkctl_args=(--no-player -p "$PORT")
+[ "$DEBUG" = 1 ] && sinkctl_args+=(--log-level debug --log-time)
+
+echo "[gui] starting $SINKCTL"
+"$SINKCTL" "${sinkctl_args[@]}"
