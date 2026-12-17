@@ -71,6 +71,9 @@ struct supplicant_peer {
 	char *prov;
 	char *pin;
 	char *sta_mac;
+
+	uint64_t invited_usec;		/* time of last group invitation */
+	bool join : 1;			/* join its group, no GO negotiation */
 };
 
 struct supplicant {
@@ -111,6 +114,9 @@ enum wps_dev_password_id {
 	DEV_PW_REGISTRAR_SPECIFIED = 0x0005,
 	DEV_PW_NFC_CONNECTION_HANDOVER = 0x0007
 };
+
+/* ignore repeated invitations of a peer while we are joining its group */
+#define SUPPLICANT_INVITE_USEC (20 * 1000ULL * 1000ULL)
 
 static void supplicant_failed(struct supplicant *s);
 static void supplicant_peer_drop_group(struct supplicant_peer *sp);
@@ -801,6 +807,15 @@ int supplicant_peer_connect(struct supplicant_peer *sp,
 		return -EINVAL;
 	}
 
+	if (sp->join) {
+		/* only valid as answer to the invitation we got */
+		sp->join = false;
+
+		r = wpas_message_append(m, "s", "join");
+		if (r < 0)
+			return log_ERR(r);
+	}
+
 	r = wpas_call_async(sp->s->bus_global, m, NULL, NULL, 0, NULL);
 	if (r < 0)
 		return log_ERR(r);
@@ -1085,6 +1100,8 @@ static void supplicant_event_p2p_go_neg_request(struct supplicant *s,
 		sp->pin = NULL;
 	}
 
+	sp->join = false;
+
 	if (!sp->g) {
 		log_debug("GO Negotiation Request from %s", mac);
 		peer_supplicant_go_neg_request(sp->p, sp->prov, sp->pin);
@@ -1092,6 +1109,57 @@ static void supplicant_event_p2p_go_neg_request(struct supplicant *s,
 		log_debug("GO Negotiation Request from already connected peer %s",
 			  mac);
 	}
+}
+
+/*
+ * A peer that already runs a group may invite us into it instead of starting a
+ * GO negotiation (Windows does that). wpas does not accept this on its own but
+ * waits for us to join the group. Report it just like a GO negotiation request,
+ * so whoever accepts those accepts invitations, too.
+ */
+static void supplicant_event_p2p_invitation_received(struct supplicant *s,
+						     struct wpas_message *ev)
+{
+	struct supplicant_peer *sp;
+	const char *mac;
+	uint64_t now;
+	char *t;
+	int r;
+
+	r = wpas_message_dict_read(ev, "go_dev_addr", 's', &mac);
+	if (r < 0) {
+		log_debug("no go_dev_addr in P2P-INVITATION-RECEIVED: %s",
+			  wpas_message_get_raw(ev));
+		return;
+	}
+
+	sp = find_peer_by_p2p_mac(s, mac);
+	if (!sp) {
+		log_debug("stale P2P-INVITATION-RECEIVED: %s",
+			  wpas_message_get_raw(ev));
+		return;
+	}
+
+	now = shl_now(CLOCK_MONOTONIC);
+	if (sp->g || (s->pending == sp &&
+		      now - sp->invited_usec < SUPPLICANT_INVITE_USEC)) {
+		log_debug("ignore repeated invitation from %s", mac);
+		return;
+	}
+
+	t = strdup("pbc");
+	if (!t)
+		return log_vENOMEM();
+
+	free(sp->prov);
+	sp->prov = t;
+	free(sp->pin);
+	sp->pin = NULL;
+	sp->join = true;
+	sp->invited_usec = now;
+
+	log_debug("invitation into group of %s", mac);
+	peer_supplicant_go_neg_request(sp->p, sp->prov, sp->pin);
 }
 
 static void supplicant_event_p2p_prov_disc_show_pin(struct supplicant *s,
@@ -1505,6 +1573,8 @@ static void supplicant_event(struct supplicant *s, struct wpas_message *m)
 			supplicant_event_p2p_go_neg_success(s, m);
 		else if (!strcmp(name, "P2P-GO-NEG-REQUEST"))
 			supplicant_event_p2p_go_neg_request(s, m);
+		else if (!strcmp(name, "P2P-INVITATION-RECEIVED"))
+			supplicant_event_p2p_invitation_received(s, m);
 		else if (!strcmp(name, "P2P-GROUP-STARTED"))
 			supplicant_event_p2p_group_started(s, m);
 		else if (!strcmp(name, "P2P-GROUP-REMOVED"))
@@ -2633,6 +2703,9 @@ static int supplicant_write_config(struct supplicant *s)
 		"driver_param=%s\n"
 		"ap_scan=%s\n"
 		"p2p_go_intent=%d\n"
+		/* makes wpas tell peers that re-invoke a group we do not know
+		 * (anymore) that it is unknown, so they pair again */
+		"persistent_reconnect=1\n"
 		"# End of configuration\n",
 
 		s->l->friendly_name ?: "unknown",
