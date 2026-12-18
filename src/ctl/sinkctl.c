@@ -82,7 +82,7 @@ GHashTable* protocol_extensions;
 
 unsigned int wfd_supported_res_cea  = 0x0001ffff;
 unsigned int wfd_supported_res_vesa = 0x1fffffff;
-unsigned int wfd_supported_res_hh   = 0x00001fff;
+unsigned int wfd_supported_res_hh   = 0x00000fff;
 
 struct ctl_wifi *get_wifi()
 {

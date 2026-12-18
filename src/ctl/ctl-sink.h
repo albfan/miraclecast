@@ -81,7 +81,7 @@ struct ctl_sink {
     GHashTable* protocol_extensions;
 };
 
-bool check_rtsp_option(struct rtsp_message *m, char *option);
+bool check_rtsp_option(struct rtsp_message *m, const char *option);
 
 #define check_and_response_option(option, response) \
     if (check_rtsp_option(m, option)) { \
