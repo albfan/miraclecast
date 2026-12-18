@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Miracast Receiver
+GenericName=Wireless Display Receiver
+Comment=Show a Windows or Android screen cast over Wi-Fi Direct
+Exec=miracle-gui
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=miracast;miraclecast;wifi;display;cast;screen;mirror;
+StartupNotify=true

@@ -64,6 +64,10 @@ struct ctl_sink {
 
     struct rtsp *rtsp;
 
+    /* pending keyframe request, see sink_idr_fn() */
+    sd_event_source *idr_source;
+    unsigned int idr_count;
+
     bool connected : 1;
     bool hup : 1;
 
@@ -77,7 +81,7 @@ struct ctl_sink {
     GHashTable* protocol_extensions;
 };
 
-bool check_rtsp_option(struct rtsp_message *m, char *option);
+bool check_rtsp_option(struct rtsp_message *m, const char *option);
 
 #define check_and_response_option(option, response) \
     if (check_rtsp_option(m, option)) { \

@@ -17,6 +17,7 @@
  * along with MiracleCast; If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include "ctl-sink.h"
 
 /*
@@ -39,7 +40,9 @@ static void sink_handle_options(struct ctl_sink *s,
 	if (r < 0)
 		return cli_vERR(r);
 
-	r = rtsp_message_append(rep, "<s>",
+	/* Use raw value: "<s>" quotes strings containing spaces/commas, which
+	 * turns the list of supported methods into a single bogus one. */
+	r = rtsp_message_append(rep, "<&>",
 				"Public",
 				"org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER");
 	if (r < 0)
@@ -100,7 +103,7 @@ static void sink_handle_get_parameter(struct ctl_sink *s,
     bool create_wfd_video_formats = wfd_video_formats == NULL;
     if (create_wfd_video_formats) {
         gchar video_formats[128];
-        sprintf(video_formats, "00 00 03 10 %08x %08x %08x 00 0000 0000 10 none none",
+        sprintf(video_formats, "00 00 01 10 %08x %08x %08x 00 0000 0000 00 none none",
                 s->resolutions_cea, s->resolutions_vesa, s->resolutions_hh);
         wfd_video_formats = strdup(video_formats);
     }
@@ -138,6 +141,46 @@ static void sink_handle_get_parameter(struct ctl_sink *s,
         }
     }
 
+    /*
+     * Windows sends nothing more (no M4) until every parameter it asked for
+     * is answered, so answer the other ones too: "none" for what is not
+     * supported. Values set in the ini file (extends.*) take precedence.
+     */
+    char hostname[HOST_NAME_MAX + 1] = "MiracleCast";
+    gethostname(hostname, sizeof(hostname));
+    hostname[HOST_NAME_MAX] = '\0';
+    const char *defaults[][2] = {
+        { "wfd_display_edid", "none" },
+        { "wfd_connector_type", "05" },
+        { "wfd_idr_request_capability", "1" },
+        { "wfd2_rotation_capability", "none" },
+        { "wfd2_video_formats", "none" },
+        { "wfd2_audio_codecs", "none" },
+        { "wfd2_video_stream_control", "none" },
+        { "intel_friendly_name", hostname },
+        { "intel_sink_manufacturer_name", "MiracleCast" },
+        { "intel_sink_model_name", "miracle-sink" },
+        { "intel_sink_version", "1.0" },
+        { "intel_sink_device_URL", "none" },
+        { "microsoft_latency_management_capability", "none" },
+        { "microsoft_format_change_capability", "none" },
+        { "microsoft_diagnostics_capability", "none" },
+        { "microsoft_cursor", "none" },
+        { "microsoft_rtcp_capability", "none" },
+        { "microsoft_video_formats", "none" },
+        { "microsoft_max_bitrate", "none" },
+        { "microsoft_multiscreen_projection", "none" },
+        { "microsoft_audio_mute", "none" },
+        { "microsoft_custom_video_formats", "none" },
+        { "microsoft_color_space_conversion", "none" },
+    };
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        if (protocol_extensions != NULL
+            && g_hash_table_contains(protocol_extensions, defaults[i][0]))
+            continue;
+        check_and_response_option(defaults[i][0], defaults[i][1]);
+    }
+
     /* wfd_uibc_capability */
     if (uibc_option) {
         gchar* wfd_uibc_capability = "input_category_list=GENERIC;"
@@ -161,8 +204,96 @@ static void sink_handle_get_parameter(struct ctl_sink *s,
         return cli_vERR(r);
 }
 
-bool check_rtsp_option(struct rtsp_message *m, char *option) {
+bool check_rtsp_option(struct rtsp_message *m, const char *option) {
 	return rtsp_message_read(m, "{<>}", option) >= 0;
+}
+
+/*
+ * The player needs a keyframe (IDR) before it can show anything. The source
+ * sends one when the stream starts, but if the player is not listening yet, or
+ * if packets get lost, it is missed and no other one follows. Thus, request
+ * new ones (M13) a few times after PLAY: 1s, 2s, 4s, 8s and 16s into the stream.
+ */
+#define SINK_IDR_REQUESTS 5
+
+static int sink_idr_fn(sd_event_source *source, uint64_t usec, void *data);
+
+static void sink_stop_idr(struct ctl_sink *s)
+{
+	if (!s->idr_source)
+		return;
+
+	sd_event_source_set_enabled(s->idr_source, SD_EVENT_OFF);
+	sd_event_source_unref(s->idr_source);
+	s->idr_source = NULL;
+}
+
+static void sink_schedule_idr(struct ctl_sink *s)
+{
+	uint64_t usec;
+	int r;
+
+	sink_stop_idr(s);
+
+	if (s->idr_count >= SINK_IDR_REQUESTS)
+		return;
+
+	/* wait as long as the stream has been running, but at least 1s */
+	usec = s->idr_count ? 1ULL << (s->idr_count - 1) : 1;
+	usec *= 1000ULL * 1000ULL;
+	r = sd_event_add_time(s->event,
+			      &s->idr_source,
+			      CLOCK_MONOTONIC,
+			      shl_now(CLOCK_MONOTONIC) + usec,
+			      0,
+			      sink_idr_fn,
+			      s);
+	if (r < 0)
+		cli_vERR(r);
+}
+
+static int sink_idr_fn(sd_event_source *source, uint64_t usec, void *data)
+{
+	_rtsp_message_unref_ struct rtsp_message *req = NULL;
+	struct ctl_sink *s = data;
+	int r;
+
+	++s->idr_count;
+	sink_schedule_idr(s);
+
+	r = rtsp_message_new_request(s->rtsp,
+				     &req,
+				     "SET_PARAMETER",
+				     "rtsp://localhost/wfd1.0");
+	if (r < 0)
+		return cli_ERR(r);
+
+	r = rtsp_message_append(req, "{&}", "wfd_idr_request");
+	if (r < 0)
+		return cli_ERR(r);
+
+	rtsp_message_seal(req);
+	cli_debug("OUTGOING: %s\n", rtsp_message_get_raw(req));
+
+	r = rtsp_call_async(s->rtsp, req, sink_req_fn, NULL, 0, NULL);
+	if (r < 0)
+		cli_vERR(r);
+
+	return 0;
+}
+
+static int sink_play_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
+{
+	struct ctl_sink *s = data;
+
+	cli_debug("INCOMING: %s\n", rtsp_message_get_raw(m));
+
+	if (rtsp_message_is_reply(m, RTSP_CODE_OK, NULL)) {
+		s->idr_count = 0;
+		sink_schedule_idr(s);
+	}
+
+	return 0;
 }
 
 static int sink_setup_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
@@ -204,7 +335,7 @@ static int sink_setup_fn(struct rtsp *bus, struct rtsp_message *m, void *data)
 	rtsp_message_seal(rep);
 	cli_debug("OUTGOING: %s\n", rtsp_message_get_raw(rep));
 
-	r = rtsp_call_async(s->rtsp, rep, sink_req_fn, NULL, 0, NULL);
+	r = rtsp_call_async(s->rtsp, rep, sink_play_fn, s, 0, NULL);
 	if (r < 0)
 		return cli_ERR(r);
 
@@ -522,6 +653,7 @@ static void sink_close(struct ctl_sink *s)
 	if (!s || s->fd < 0)
 		return;
 
+	sink_stop_idr(s);
 	rtsp_remove_match(s->rtsp, sink_rtsp_fn, s);
 	rtsp_detach_event(s->rtsp);
 	rtsp_unref(s->rtsp);

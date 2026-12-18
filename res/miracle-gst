@@ -75,25 +75,46 @@ then
   RUN+="--gst-debug=${DEBUG} "
 fi
 
-RUN+="udpsrc port=$PORT caps=\"application/x-rtp, media=video\" ! rtpjitterbuffer latency=100 ! rtpmp2tdepay ! tsdemux "
+RUN+="udpsrc port=$PORT caps=\"application/x-rtp, media=video, clock-rate=90000, encoding-name=MP2T\" ! rtpjitterbuffer latency=100 ! rtpmp2tdepay ! tsdemux "
 
 if [ $AUDIO == '1' ]
 then
   RUN+="name=demuxer demuxer. "
 fi
 
-RUN+="! queue max-size-buffers=0 max-size-time=0 ! h264parse ! avdec_h264 ! videoconvert ! "
+# Pick the first available H.264 decoder: distros shipping a patent-free
+# ffmpeg (e.g. Fedora's ffmpeg-free) have no avdec_h264.
+H264DEC=''
+for dec in avdec_h264 vah264dec vaapih264dec openh264dec
+do
+  if gst-inspect-1.0 --exists "$dec" 2>/dev/null
+  then
+    H264DEC="$dec"
+    break
+  fi
+done
+if [ -z "$H264DEC" ]
+then
+  echo "no H.264 decoder found (tried avdec_h264, vah264dec, vaapih264dec, openh264dec)" >&2
+  exit 1
+fi
+
+RUN+="! queue max-size-buffers=0 max-size-time=0 ! h264parse ! $H264DEC ! videoconvert ! "
 
 if [ $SCALE == '1' ]
 then
   RUN+="videoscale method=1 ! video/x-raw,width=${WIDTH},height=${HEIGHT} ! "
 fi
 
-RUN+="autovideosink "
+# sync=false: render frames as soon as they are decoded; for screen
+# mirroring low latency matters more than A/V clock sync.
+RUN+="autovideosink sync=false "
 
 if [ $AUDIO == '1' ]
 then
-  RUN+="demuxer. ! queue max-size-buffers=0 max-size-time=0 ! aacparse ! avdec_aac ! audioconvert ! audioresample ! autoaudiosink "
+  # WFD AAC is always 48kHz; without saying so, the sound device is first opened
+  # at 1Hz when the source announces audio but has not sent any yet
+  RUN+="demuxer. ! queue max-size-buffers=0 max-size-time=0 ! aacparse ! audio/mpeg,rate=48000 ! avdec_aac ! audioconvert ! audioresample ! autoaudiosink "
 fi
 
 echo "running: $RUN"

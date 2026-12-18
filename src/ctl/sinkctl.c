@@ -74,6 +74,7 @@ static const int DEFAULT_RSTP_PORT = 7236;
 bool uibc_option;
 bool uibc_enabled;
 bool external_player;
+static bool no_player;
 int rstp_port;
 int uibc_port;
 char* player;
@@ -81,7 +82,7 @@ GHashTable* protocol_extensions;
 
 unsigned int wfd_supported_res_cea  = 0x0001ffff;
 unsigned int wfd_supported_res_vesa = 0x1fffffff;
-unsigned int wfd_supported_res_hh   = 0x00001fff;
+unsigned int wfd_supported_res_hh   = 0x00000fff;
 
 struct ctl_wifi *get_wifi()
 {
@@ -602,7 +603,7 @@ void ctl_fn_sink_disconnected(struct ctl_sink *s)
 void ctl_fn_sink_resolution_set(struct ctl_sink *s)
 {
 	cli_printf("SINK set resolution %dx%d\n", s->hres, s->vres);
-	if (sink_connected)
+	if (sink_connected && !no_player)
 		spawn_gst(s);
 }
 
@@ -796,6 +797,8 @@ void cli_fn_help()
 	       "  -p --port <port>                  Port for rtsp (default %d)\n"
 	       "     --uibc                         Enables UIBC\n"
 	       "  -e --external-player           Configure player to use\n"
+	       "     --no-player                 Do not start a player, the stream is\n"
+	       "                                    received by another program\n"
 	       "     --res <n,n,n>               Supported resolutions masks (CEA, VESA, HH)\n"
 	       "                                    default CEA  %08X\n"
 	       "                                    default VESA %08X\n"
@@ -887,6 +890,7 @@ static int parse_argv(int argc, char *argv[])
 		ARG_RES,
 		ARG_HELP_RES,
 		ARG_UIBC,
+		ARG_NO_PLAYER,
       ARG_HELP_COMMANDS,
 	};
 	static const struct option options[] = {
@@ -905,6 +909,7 @@ static int parse_argv(int argc, char *argv[])
 		{ "port",		required_argument,	NULL,	'p' },
 		{ "uibc",		no_argument,		NULL,	ARG_UIBC },
 		{ "external-player",		required_argument,		NULL,	'e' },
+		{ "no-player",	no_argument,		NULL,	ARG_NO_PLAYER },
 		{}
 	};
 	int c;
@@ -963,6 +968,9 @@ static int parse_argv(int argc, char *argv[])
 			break;
 		case ARG_UIBC:
 			uibc_option = true;
+			break;
+		case ARG_NO_PLAYER:
+			no_player = true;
 			break;
 		case '?':
 			return -EINVAL;
