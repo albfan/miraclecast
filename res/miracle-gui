@@ -104,6 +104,24 @@ def take_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
+def find_pkexec():
+    """Return a pkexec that is setuid root, or None.
+
+    NixOS keeps the setuid copy in /run/wrappers/bin, apart from the
+    unprivileged one in the store that PATH may find first.
+    """
+    for path in ("/run/wrappers/bin/pkexec", shutil.which("pkexec")):
+        if not path:
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_uid == 0 and st.st_mode & 0o4000:
+            return path
+    return None
+
+
 def first_element(*names):
     """Return the first of these GStreamer elements that is installed."""
     return next((n for n in names if Gst.ElementFactory.find(n)), None)
@@ -546,8 +564,14 @@ class Window(Adw.ApplicationWindow):
             self._set_state("error", "Not found: " + ", ".join(missing)
                             + ". Build the project first (ninja -C build).")
             return
-        if not shutil.which("pkexec"):
-            self._set_state("error", "pkexec is not installed.")
+        pkexec = find_pkexec()
+        if not pkexec:
+            if shutil.which("pkexec"):
+                self._set_state("error", "pkexec is not setuid root. On NixOS,"
+                                " set security.polkit.enablePkexecWrapper"
+                                " = true.")
+            else:
+                self._set_state("error", "pkexec is not installed.")
             return
 
         ok, text = radio_state()
@@ -561,7 +585,7 @@ class Window(Adw.ApplicationWindow):
         self.link_model.splice(0, self.link_model.get_n_items(), [])
         self.link_row.set_subtitle("Detected when started")
 
-        cmd = ["pkexec", self.helper, self.wifid, self.sinkctl, str(RTP_PORT),
+        cmd = [pkexec, self.helper, self.wifid, self.sinkctl, str(RTP_PORT),
                "1" if self.debug_row.get_active() else "0"]
 
         master, slave = pty.openpty()
